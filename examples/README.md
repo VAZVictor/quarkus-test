@@ -1,42 +1,70 @@
-# Codebeispiele für `quarkus-test`
+# Repo-spezifische Beispiele: Quarkus REST, CDI und REST-assured
 
-Diese Notizen beziehen sich auf den aktuellen Projektstand im Paket `info.unterrainer.htl`. Sie verwenden die vorhandenen Klassen `StudentResource`, `Student`, den CDI-Dienst und JUnit/REST-assured.
+Diese Beispiele beziehen sich auf den aktuellen Code in `info.unterrainer.htl`. Sie sind zur Vorbereitung vor dem Test gedacht. Du hast gesagt, dass KI während des Tests nicht verwendet werden darf; verwende KI-generierte Unterlagen dort nur, falls die Lehrkraft das ausdrücklich erlaubt.
 
-> Nur zum Lernen vor dem Test. Du hast gesagt, dass KI während des Tests nicht verwendet werden darf; verwende KI-generierte Notizen oder Code morgen im Test nur, falls die Lehrkraft sie ausdrücklich erlaubt.
-
-## So ist das Repo aufgebaut
+## Aufbau und Architektur
 
 ```text
 src/main/java/info/unterrainer/htl/
-  StudentResource.java             # HTTP-/REST-Schicht
-  Student.java                     # JSON-Datenobjekt mit Lombok
-  service/DatabaseService.java     # CDI-Bean mit In-Memory-Map
+  StudentResource.java             # REST-/HTTP-Schicht
+  Student.java                     # JSON-Modell mit Lombok
+  service/DatabaseService.java     # CDI-Service mit In-Memory-Map
 
 src/test/java/info/unterrainer/htl/
-  StudentResourceTest.java                  # REST-Erfolgsfälle
-  StudentResourceMockServiceTest.java       # Spy-Beispiel
-  StudentResourceErrorExamplesTest.java     # ergänzende 404-Fälle
+  StudentResourceTest.java                  # REST-assured-Erfolgstests
+  StudentResourceMockServiceTest.java       # Resource-Tests mit Mock-Service
+  StudentResourceErrorExamplesTest.java     # zusätzliche 404-Fälle
 ```
 
-Der CDI-Dienst ist mit `@ApplicationScoped` markiert und verwaltet die Student-Daten in einer `Map<Long, Student>`. `reset()` setzt die Map und den ID-Zähler zurück und legt zwei Beispiel-Studierende mit IDs 1 und 2 an. Die REST-Tests rufen diese Methode in `@BeforeEach` auf, damit jeder Test mit demselben Zustand startet.
+`DatabaseService` ist mit `@ApplicationScoped` markiert und hält eine `Map<Long, Student>` im Arbeitsspeicher. Trotz des Klassennamens verwendet das Projekt **keine echte Datenbank**. `reset()` leert die Map, setzt den Zähler zurück und fügt zwei Beispiel-Studierende mit IDs 1 und 2 ein. Die normalen REST-Tests rufen `reset()` in `@BeforeEach` auf. In der Anwendung wird dieser Seed-Zustand nicht automatisch beim Start angelegt.
 
-## Beispiel: Endpunkte aus `StudentResource`
+Die Resource injiziert den Service derzeit mit Field Injection (`@Inject`). Die Übung „First REST Service 2“ zeigt ebenfalls die Service-Injection. Für Initialisierung im Konstruktor wäre Constructor Injection nötig, weil Field Injection erst nach dem Konstruktor ausgeführt wird; alternativ kann Initialisierung nach Field Injection mit `@PostConstruct` erfolgen.
 
-Die Resource stellt diese HTTP-Operationen bereit:
+## Tatsächliche Endpunkte und Antworten
 
-```text
-GET    /students       -> Liste, 200
-GET    /students/{id}  -> einzelner Student, 200 oder 404
-POST   /students       -> Student anlegen, 201 + Location
-PUT    /students/{id}  -> vorhandenen Student ändern, 200 oder 404
-DELETE /students/{id}  -> löschen, 204 oder 404
+| Request | Verhalten im aktuellen Projekt |
+|---|---|
+| `GET /students` | Liste, `200 OK` |
+| `GET /students/{id}` | Student mit `200 OK` oder `404 Not Found` |
+| `POST /students` | Student anlegen, `201 Created`, JSON-Body und `Location` |
+| `PUT /students/{id}` | vorhandenen Student ändern, `200 OK`, oder bei unbekannter ID `404` |
+| `DELETE /students/{id}` | löschen, `204 No Content`, oder bei unbekannter ID `404` |
+
+Bei `404` liefert die Resource aktuell JSON wie `{"error":"Student not found"}`. Das Projekt hat keine Bean-Validation-Erweiterung und die `Student`-Felder tragen keine Validierungs-Constraints. Deshalb ist `400 Bad Request` für leere Namen, ungültige E-Mails oder ähnliche Eingaben **kein** belegtes Verhalten dieser API.
+
+## Beispiel: GET mit REST-assured prüfen
+
+```java
+@QuarkusTest
+class StudentResourceTest {
+    @Inject
+    DatabaseService databaseService;
+
+    @BeforeEach
+    void reset() {
+        databaseService.reset();
+    }
+
+    @Test
+    void getByIdReturnsFirstSeededStudent() {
+        given()
+          .when()
+            .get("/students/1")
+          .then()
+            .statusCode(200)
+            .contentType("application/json")
+            .body("id", is(1))
+            .body("fullName", is("Gerald Unterrainer"))
+            .body("email", is("gerald@unterrainer.info"));
+    }
+}
 ```
 
-Die Klasse erhält den Dienst per `@Inject`. Das ist CDI: Quarkus verwaltet die Bean und stellt sie der Resource bereit. Die Resource spricht HTTP, während der Dienst den Zugriff auf die Map und die CRUD-Operationen kapselt.
+`given()` bereitet den Request vor, `when()` sendet den Request und `then()` prüft die Response. Der Reset macht den erwarteten Datensatz reproduzierbar und verhindert Abhängigkeit von der Testreihenfolge.
 
-## Beispiel: POST-Request und `Location` testen
+## Beispiel: POST, `201` und `Location`
 
-Ein Test kann einen Student ohne ID senden. Die aktuelle Resource sucht die höchste vorhandene ID und setzt die nächste ID. Nach dem Reset sind 1 und 2 belegt, daher ist die nächste ID 3.
+Nach `reset()` sind die IDs 1 und 2 belegt. Die aktuelle `StudentResource` vergibt beim POST ohne ID die nächste ID, indem sie die vorhandene Liste durchsucht. Daher ist sie in diesem Test 3. Die ID-Vergabe befindet sich momentan noch in der Resource; sie in den Service zu verschieben wäre ein mögliches Refactoring, nicht der Ist-Stand.
 
 ```java
 Student payload = Student.builder()
@@ -56,22 +84,17 @@ String location = given()
         .extract()
         .header("Location");
 
-// Optionaler Folgerequest: Ressource über die zurückgegebene URI wieder lesen.
 given()
-    .when()
-        .get(location)
-    .then()
-        .statusCode(200)
-        .body("email", is("alex@example.com"));
+  .when()
+    .get(location)
+  .then()
+    .statusCode(200)
+    .body("email", is("alex@example.com"));
 ```
 
-`given()` bereitet Request und Body vor, `when()` sendet den Request, `then()` prüft die Response. `201 Created` zeigt die Erstellung an. Der `Location`-Header nennt die neue Ressource.
+`201 Created` signalisiert die Erstellung. Der `Location`-Header nennt die neue Ressource. Den Folgerequest kann der Test direkt mit diesem Header aufbauen, statt eine URL erneut zusammenzusetzen.
 
-## Ergänzende 404-Codebeispiele
-
-Die Datei `StudentResourceErrorExamplesTest.java` ergänzt drei Fälle, die im bestehenden `StudentResourceTest` noch nicht abgedeckt sind: unbekannte ID bei GET, DELETE und PUT. Jeder Test setzt zuvor den In-Memory-Datensatz zurück. Das hilft zu sehen, dass Fehlerfälle API-Verhalten sind, das genauso getestet werden sollte wie Erfolg.
-
-Beispiel GET mit unbekannter ID:
+## Beispiel: unbekannte ID ergibt `404`
 
 ```java
 given()
@@ -82,50 +105,58 @@ given()
     .body("error", is("Student not found"));
 ```
 
-## Bestehende Mock-/Spy-Datei: Lernhinweise
+Die zusätzlichen Tests prüfen dieselbe Fehlerantwort bei unbekannter ID für GET, DELETE und PUT. Sie setzen den echten In-Memory-Service jeweils vorher zurück.
 
-`StudentResourceMockServiceTest` nutzt aktuell `@InjectSpy`. Ein Spy verwendet die echte Bean und beobachtet beziehungsweise überschreibt ausgewählte Methoden. Wenn das Lernziel ist, die echte Service-Bean vollständig zu ersetzen, ist `@InjectMock` geeigneter. Beim Spy ist für das Überschreiben des Rückgabewerts häufig `doReturn(...).when(spy).method(...)` nötig, da `when(spy.method())` die echte Methode zuerst aufrufen kann.
+## Resource isoliert mit `@InjectMock` testen
 
-In `getById_resturnsFirstSeeded()` fallen drei konkrete Stellen auf, die ein Testergebnis verfälschen können:
-
-1. `any(Long.class)` wird an eine Methode mit primitiver `long`-Signatur übergeben. Verwende dafür den primitiven Matcher `anyLong()`.
-2. Der JSON-Feldname lautet `fullName`, nicht `fullname`.
-3. Der gestubbte E-Mail-Wert ist als `gerald@unterrainder.info` geschrieben, während der erwartete beziehungsweise reale Wert `gerald@unterrainer.info` lautet.
-
-So sieht die Korrektur der Assertions aus, wenn du für den Test einen passenden Student stubbst:
+`@InjectMock` ersetzt die echte CDI-Bean im `@QuarkusTest`. Der Test prüft damit den HTTP-Vertrag der Resource, während Mockito festlegt, was der Service zurückgibt. Weil dieser Repo-Service `getStudent(long)` mit einem primitiven `long` entgegennimmt, ist `anyLong()` der passende Matcher.
 
 ```java
-.body("fullName", is("Gerald Unterrainer"))
-.body("email", is("gerald@unterrainer.info"));
-```
+@QuarkusTest
+class StudentResourceMockServiceTest {
+    @InjectMock
+    DatabaseService databaseService;
 
-Diese Hinweise sind Beobachtungen am Code, keine bereits angewandte Änderung. Die vorhandene `StudentResourceMockServiceTest.java` bleibt unangetastet.
+    @BeforeEach
+    void stubList() {
+        Mockito.when(databaseService.getStudents())
+                .thenReturn(getDefaultList());
+    }
 
-## Architekturbeobachtung am aktuellen Code
+    @Test
+    void getByIdReturnsStubbedStudent() {
+        Student student = Student.builder()
+                .id(1L)
+                .fullName("Gerald Unterrainer")
+                .email("gerald@unterrainer.info")
+                .build();
+        Mockito.when(databaseService.getStudent(anyLong())).thenReturn(student);
 
-Der nächste gute Refactoring-Schritt wäre, die ID-Vergabe aus `StudentResource.createStudent()` in die Service-Schicht zu verschieben. Die Resource berechnet derzeit selbst `maxId + 1`, obwohl der Dienst bereits einen Zähler und `inc()` besitzt. Wenn die ID-Vergabe zentral im Service liegt, bleibt die Resource stärker auf HTTP beschränkt, und die Service-Regel lässt sich separat testen.
-
-Ein mögliches Muster wäre:
-
-```java
-// Konzeptskizze für den Service
-public Student create(Student incoming) {
-    incoming.setId(inc());
-    students.put(incoming.getId(), incoming);
-    return incoming;
+        given()
+          .when()
+            .get("/students/1")
+          .then()
+            .statusCode(200)
+            .body("id", is(1))
+            .body("fullName", is("Gerald Unterrainer"))
+            .body("email", is("gerald@unterrainer.info"));
+    }
 }
 ```
 
-Dann delegiert die Resource an `ds.create(incoming)` und baut aus dem zurückgegebenen Objekt die `201`-Response. Die Skizze ist **kein** bereits eingebauter Code. Sie zeigt die Verantwortlichkeitsteilung und müsste an die konkrete API eurer Klasse angepasst werden.
+Ein **Mock** ist eine Ersatz-Bean, deren Verhalten der Test vorgibt. Ein **Spy** beobachtet dagegen eine echte Bean und kann Aufrufe verifizieren. In der Übung wird beim Spy-Beispiel `getStudents()` einmal aufgerufen; die korrekte Aufrufzahl ist daher `times(1)`. Für reine Response-Beispiele ist der Mock einfacher, weil er keinen echten Servicezustand verwendet.
 
-## Ausführen
+## Hinweise zum aktuellen Stand
 
-Im Repository liegt `mvnw`, aber beim Klonen fehlte `.mvn/wrapper/maven-wrapper.properties`; außerdem ist `mvn` in der aktuellen Umgebung nicht installiert. Daher konnte ich die Tests hier nicht starten. Mit einer funktionierenden Maven-Installation und den nötigen Java-Voraussetzungen kannst du im Repo `mvn test` ausführen. Die Tests in dieser Datei sind ergänzend; vorhandene Fehler in anderen Testklassen können den gesamten Lauf trotzdem fehlschlagen lassen.
+- `StudentResourceMockServiceTest` war zuvor mit `@InjectSpy` annotiert, obwohl die Beispiele einen vollständig ersetzten Service benötigen. Außerdem verwendete es `any(Long.class)` für eine primitive `long`-Signatur und hatte die JSON-Feldschreibweise `fullname` sowie eine abweichende E-Mail-Adresse. Die Datei ist jetzt als konsistenter Mock-Test formuliert.
+- Die echte REST-API implementiert derzeit keine Bean Validation. Übernimm deshalb keine `400`-Erwartung aus den allgemeinen Book-Beispielen der Präsentationen auf diese Student-API.
+- Der Name `DatabaseService` kommt aus der Übung. Die Klasse enthält hier nur eine Map; es wird keine Datenbank eingerichtet oder verwendet.
 
-## Projektdateien
+## Relevante Dateien
 
 - [StudentResource](../src/main/java/info/unterrainer/htl/StudentResource.java)
 - [DatabaseService](../src/main/java/info/unterrainer/htl/service/DatabaseService.java)
 - [Student](../src/main/java/info/unterrainer/htl/Student.java)
-- [Bestehende REST-assured-Tests](../src/test/java/info/unterrainer/htl/StudentResourceTest.java)
-- [Zusätzliche Fehlerfall-Tests](../src/test/java/info/unterrainer/htl/StudentResourceErrorExamplesTest.java)
+- [REST-Erfolgstests](../src/test/java/info/unterrainer/htl/StudentResourceTest.java)
+- [Mock-Service-Test](../src/test/java/info/unterrainer/htl/StudentResourceMockServiceTest.java)
+- [404-Fehlerfall-Tests](../src/test/java/info/unterrainer/htl/StudentResourceErrorExamplesTest.java)
